@@ -9,7 +9,7 @@
       "last_period": {"default": "mdi:calendar-clock"}
     },
     "button": {
-      "download_bill": {"default": "mdi:file-pdf-box"}
+      "download_bill": {"default": "mdi:receipt-text-outline"}
     },
     "number": {
       "meter_input": {"default": "mdi:counter"}

@@ -55,5 +55,17 @@
         "name": "Расчётный период"
       }
     }
+  },
+  "services": {
+    "get_bill": {
+      "name": "Получить счёт",
+      "description": "Скачать PDF-квитанцию и отправить событие teploenergo_get_bill_completed",
+      "fields": {
+        "device_id": {
+          "name": "Лицевой счёт",
+          "description": "Выберите лицевой счёт Теплоэнерго НН"
+        }
+      }
+    }
   }
 }

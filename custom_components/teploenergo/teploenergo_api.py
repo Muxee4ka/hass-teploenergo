@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import unquote_plus
 
 import aiohttp
+from yarl import URL
 
-from .const import BASE_URL, METER_TYPE_GVS, METER_TYPE_OTOP
+from .const import BASE_URL, METER_TYPE_GVS, METER_TYPE_OTOP, WEB_BASE_URL
 from .exceptions import TeploenergoAuthError, TeploenergoConnectionError
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,6 +64,7 @@ class TeploenergoApi:
         self._login = login
         self._password = password
         self._sessid: str = ""
+        self._phpsessid: str = ""
         self._session: aiohttp.ClientSession | None = None
         self._auth_lock = asyncio.Lock()
         self._accruals_ls_broken_warned = False
@@ -78,9 +81,29 @@ class TeploenergoApi:
             )
         return self._session
 
+    def _extract_phpsessid(self, resp: aiohttp.ClientResponse | None = None) -> str:
+        """Return PHPSESSID from a response or the mobilelk cookie jar."""
+        if resp is not None:
+            resp_cookies = getattr(resp, "cookies", None)
+            if isinstance(resp_cookies, Mapping) and "PHPSESSID" in resp_cookies:
+                morsel = resp_cookies["PHPSESSID"]
+                return getattr(morsel, "value", str(morsel))
+
+        if self._session is not None and hasattr(self._session, "cookie_jar"):
+            jar_cookies = self._session.cookie_jar.filter_cookies(URL(BASE_URL))
+            if isinstance(jar_cookies, Mapping) and "PHPSESSID" in jar_cookies:
+                morsel = jar_cookies["PHPSESSID"]
+                return getattr(morsel, "value", str(morsel))
+
+        return self._phpsessid
+
     async def authenticate(self) -> None:
         async with self._auth_lock:
             session = self._ensure_session()
+            # Clear stale cookies (including any guest PHPSESSID from zhitel.oko-nn.ru).
+            cookie_jar = getattr(session, "cookie_jar", None)
+            if cookie_jar is not None and hasattr(cookie_jar, "clear"):
+                cookie_jar.clear()
             try:
                 async with session.post(
                     f"{BASE_URL}/users/auth/",
@@ -94,6 +117,7 @@ class TeploenergoApi:
                 raise TeploenergoAuthError(data.get("Text") or "auth_failed")
 
             self._sessid = data["Result"]
+            self._phpsessid = self._extract_phpsessid(resp) or self._phpsessid
             _LOGGER.debug("Authenticated, sessid=%s…", self._sessid[:8])
 
     @property
@@ -135,6 +159,7 @@ class TeploenergoApi:
             if text == "SESSION_EXPIRED" and not _retried:
                 _LOGGER.debug("Session expired, re-authenticating")
                 self._sessid = ""
+                self._phpsessid = ""
                 await self.authenticate()
                 return await self._get(path, params, _retried=True)
             if text == "SESSION_EXPIRED":
@@ -227,16 +252,63 @@ class TeploenergoApi:
 
         _LOGGER.debug("Reading submitted: meterId=%s value=%s", meter_id, value)
 
-    async def download_bill(self, postal_index: str, ls: str) -> bytes:
-        """Download the current bill PDF. No auth required — static file."""
-        url = f"{BASE_URL}/upload/complete/{postal_index}/{ls}.pdf"
+    async def download_bill(self, ls: str, *, _retried: bool = False) -> bytes:
+        """Download the current bill PDF via zhitel.oko-nn.ru using shared PHPSESSID."""
+        session = self._ensure_session()
+        if not self._sessid or not self._extract_phpsessid():
+            await self.authenticate()
+
+        phpsessid = self._extract_phpsessid()
+        # Pass PHPSESSID explicitly because CookieJar scopes it to mobilelk.oko-nn.ru.
+        headers = {"Cookie": f"PHPSESSID={phpsessid}"} if phpsessid else {}
+        invoice_url = f"{WEB_BASE_URL}/invoice/"
+
         try:
-            async with self._ensure_session().get(url) as resp:
+            async with session.post(
+                invoice_url,
+                params={"LIC": ls, "action": "getImg", "sessid": self._sessid},
+                headers=headers,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in (301, 302, 303, 307, 308):
+                    if not _retried:
+                        self._sessid = ""
+                        self._phpsessid = ""
+                        await self.authenticate()
+                        return await self.download_bill(ls, _retried=True)
+                    raise TeploenergoAuthError("Session expired while downloading bill")
+                if resp.status != 200:
+                    raise TeploenergoConnectionError(
+                        f"Invoice preparation failed: HTTP {resp.status}"
+                    )
+                meta = await self._parse_json(resp)
+                if isinstance(meta, dict) and not (meta.get("IMAGE") or meta.get("PDF")):
+                    raise TeploenergoConnectionError(f"Bill is not available for LS {ls}")
+
+            async with session.get(
+                invoice_url,
+                params={"action": "getInvoiceFile", "ls": ls},
+                headers=headers,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in (301, 302, 303, 307, 308):
+                    if not _retried:
+                        self._sessid = ""
+                        self._phpsessid = ""
+                        await self.authenticate()
+                        return await self.download_bill(ls, _retried=True)
+                    raise TeploenergoAuthError("Session expired while downloading bill")
                 if resp.status != 200:
                     raise TeploenergoConnectionError(f"Bill download failed: HTTP {resp.status}")
-                return await resp.read()
+                pdf_bytes = await resp.read()
         except aiohttp.ClientError as exc:
             raise TeploenergoConnectionError(str(exc)) from exc
+
+        if not pdf_bytes.startswith(b"%PDF"):
+            raise TeploenergoConnectionError(
+                f"Bill download returned non-PDF response: {pdf_bytes[:100]!r}"
+            )
+        return pdf_bytes
 
     async def get_meters(self) -> list[MeterInfo]:
         raw: dict = await self._get("/apartmentPu/list/")

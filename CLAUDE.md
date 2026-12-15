@@ -44,6 +44,13 @@ Returns `Set-Cookie: PHPSESSID=...` and a JSON body containing a Bitrix `sessid`
 | GET | `/accruals/listSixMonth/?ls=<account_no>` | Six-month accrual history. **Since ~Nov 2026 a non-empty `ls` returns HTTP 500** (PHP fatal in `AccrualController.php:68`) — send `ls=` empty for the default account, as the Android app does; the client falls back automatically |
 | GET | `/apartmentPu/list/` | List apartments and metering units (PU) |
 
+### Bill PDF download (`https://zhitel.oko-nn.ru/invoice/`)
+
+Direct static downloads at `/upload/complete/{postal_index}/{ls}.pdf` return HTTP 404. The web cabinet (`https://zhitel.oko-nn.ru`) shares the same Bitrix `PHPSESSID` cookie and `sessid` token obtained from `POST https://mobilelk.oko-nn.ru/users/auth/`, passed explicitly in the `Cookie: PHPSESSID=<id>` header:
+
+1. `POST https://zhitel.oko-nn.ru/invoice/?LIC=<ls>&action=getImg&sessid=<sessid>` — ensures/checks invoice readiness (`{"PDF": ..., "IMAGE": ..., "LS": ...}`)
+2. `GET https://zhitel.oko-nn.ru/invoice/?action=getInvoiceFile&ls=<ls>` (with `allow_redirects=False`) — returns PDF bytes (or `302` redirect when session expired, or `200 ERROR` if unavailable)
+
 All responses are gzip-compressed (`Accept-Encoding: gzip` required).
 
 ### Key observations

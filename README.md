@@ -24,7 +24,7 @@
 - **Приборы учёта** — текущие показания счётчиков ГВС (м³) и ИТП Отопления (Гкал)
 - **Срок поверки** — дата следующей поверки каждого прибора
 - **Передача показаний** — ввод и отправка показаний прямо из Home Assistant
-- **Квитанция** — скачивание PDF-квитанции одной кнопкой (сохраняется в `/www/teploenergo/` с уведомлением и ссылкой для скачивания)
+- **Квитанция** — скачивание PDF-квитанции через сервис `teploenergo.get_bill` или кнопкой «Скачать счёт» (сохраняется в `/tmp/bill_{ls}.pdf` и отправляет событие `teploenergo_get_bill_completed`)
 
 Данные обновляются каждый час. Поддерживается несколько лицевых счётов — каждый добавляется как отдельное устройство.
 
@@ -66,7 +66,7 @@
 | `sensor` | Показание × N | Текущее значение каждого ПУ (Гкал или м³) |
 | `sensor` | Срок поверки × N | Дата поверки каждого ПУ (diagnostic) |
 | `number` | Ввод показания × N | Передача показаний |
-| `button` | Скачать квитанцию | Загрузка PDF в `/www/teploenergo/` |
+| `button` | Скачать счёт | Загрузка PDF в `/tmp/bill_{ls}.pdf` через сервис `teploenergo.get_bill` |
 
 ## Примеры автоматизаций
 
@@ -111,23 +111,35 @@ action:
 </details>
 
 <details>
-<summary><b>Скачать квитанцию и уведомить</b></summary>
+<summary><b>Скачать квитанцию и отправить в Telegram</b></summary>
 
 ```yaml
-alias: "Квитанция Теплоэнерго"
+alias: "Запросить счёт Теплоэнерго"
 trigger:
   - platform: time
     at: "10:00:00"
-  condition:
-    - condition: template
-      value_template: "{{ now().day == 1 }}"
+condition:
+  - condition: template
+    value_template: "{{ now().day == 5 }}"
 action:
   - service: button.press
     target:
       entity_id: button.teploenergo_ls_XXXXXXXXXX_download_bill
 ```
 
-После нажатия Home Assistant создаст уведомление со ссылкой на PDF.
+После нажатия (или вызова `teploenergo.get_bill`) файл сохраняется в `/tmp/bill_XXXXXXXXXX.pdf`, а на шину событий отправляется `teploenergo_get_bill_completed` с полями `device_id`, `date` и `url`:
+
+```yaml
+alias: "Уведомление о счёте Теплоэнерго"
+trigger:
+  - platform: event
+    event_type: teploenergo_get_bill_completed
+action:
+  - service: telegram_bot.send_document
+    data:
+      file: "{{ trigger.event.data.url }}"
+      caption: "Счёт Теплоэнерго за {{ trigger.event.data.date }}"
+```
 
 </details>
 

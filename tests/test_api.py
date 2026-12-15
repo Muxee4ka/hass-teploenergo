@@ -290,16 +290,129 @@ async def test_send_meter_reading_raises_on_api_error():
 # ── download_bill ─────────────────────────────────────────────────────────────
 
 
-async def test_download_bill_returns_bytes():
+def _make_auth_resp(sessid: str = "test_sessid", phpsessid: str = "php_sess_123"):
+    resp = _make_resp({"Status": True, "ErrorCode": None, "Text": "", "Result": sessid})
+    resp.cookies = {"PHPSESSID": MagicMock(value=phpsessid)}
+    return resp
+
+
+def _make_pdf_resp(body: bytes = b"%PDF-1.4 content", status: int = 200):
     resp = MagicMock()
-    resp.status = 200
-    resp.read = AsyncMock(return_value=b"%PDF-1.4 content")
+    resp.status = status
+    resp.read = AsyncMock(return_value=body)
     resp.__aenter__ = AsyncMock(return_value=resp)
     resp.__aexit__ = AsyncMock(return_value=False)
+    return resp
 
-    session = _make_session(get_resp=resp)
+
+def _make_redirect_resp(status: int = 302):
+    resp = MagicMock()
+    resp.status = status
+    resp.__aenter__ = AsyncMock(return_value=resp)
+    resp.__aexit__ = AsyncMock(return_value=False)
+    return resp
+
+
+async def test_download_bill_returns_bytes():
+    meta_resp = _make_resp(
+        {
+            "PDF": "/upload/complete/603057/7024690127.pdf",
+            "IMAGE": "?action=getInvoicePreview",
+            "LS": "7024690127",
+        }
+    )
+    pdf_resp = _make_pdf_resp(b"%PDF-1.7 content")
+    session = _make_session(post_resp=meta_resp, get_resp=pdf_resp)
+    session.cookie_jar = MagicMock()
+    session.cookie_jar.filter_cookies = MagicMock(
+        return_value={"PHPSESSID": MagicMock(value="php_sess_123")}
+    )
+
     with patch("aiohttp.TCPConnector"), patch("aiohttp.ClientSession", return_value=session):
         api = TeploenergoApi("u@e.com", "p")
-        data = await api.download_bill("603057", "7024690127")
+        api._sessid = "my_sessid"
+        data = await api.download_bill("7024690127")
 
-    assert data == b"%PDF-1.4 content"
+    assert data == b"%PDF-1.7 content"
+
+    post_url, post_kwargs = session.post.call_args[0][0], session.post.call_args[1]
+    assert post_url == "https://zhitel.oko-nn.ru/invoice/"
+    assert post_kwargs["params"] == {
+        "LIC": "7024690127",
+        "action": "getImg",
+        "sessid": "my_sessid",
+    }
+    assert post_kwargs["headers"] == {"Cookie": "PHPSESSID=php_sess_123"}
+    assert post_kwargs["allow_redirects"] is False
+
+    get_url, get_kwargs = session.get.call_args[0][0], session.get.call_args[1]
+    assert get_url == "https://zhitel.oko-nn.ru/invoice/"
+    assert get_kwargs["params"] == {"action": "getInvoiceFile", "ls": "7024690127"}
+    assert get_kwargs["headers"] == {"Cookie": "PHPSESSID=php_sess_123"}
+    assert get_kwargs["allow_redirects"] is False
+
+
+async def test_download_bill_retries_on_redirect():
+    post_calls = []
+    get_calls = []
+
+    def fake_post(url, **kwargs):
+        post_calls.append(url)
+        if url.endswith("/users/auth/"):
+            return _make_auth_resp(sessid="new_sessid", phpsessid="new_php_sess")
+        if len(post_calls) == 1:
+            return _make_redirect_resp(302)
+        return _make_resp({"PDF": "/upload/complete/603057/7024690127.pdf", "IMAGE": "ok"})
+
+    def fake_get(url, **kwargs):
+        get_calls.append(kwargs)
+        return _make_pdf_resp(b"%PDF-1.7 retried")
+
+    session = MagicMock()
+    session.closed = False
+    session.close = AsyncMock()
+    session.post = MagicMock(side_effect=fake_post)
+    session.get = MagicMock(side_effect=fake_get)
+    session.cookie_jar = MagicMock()
+    session.cookie_jar.filter_cookies = MagicMock(return_value={})
+
+    with patch("aiohttp.TCPConnector"), patch("aiohttp.ClientSession", return_value=session):
+        api = TeploenergoApi("u@e.com", "p")
+        api._sessid = "stale_sessid"
+        api._phpsessid = "stale_php_sess"
+        data = await api.download_bill("7024690127")
+
+    assert data == b"%PDF-1.7 retried"
+    assert api._sessid == "new_sessid"
+    assert api._phpsessid == "new_php_sess"
+    assert len(get_calls) == 1
+    assert get_calls[0]["headers"] == {"Cookie": "PHPSESSID=new_php_sess"}
+
+
+async def test_download_bill_raises_on_non_pdf_response():
+    meta_resp = _make_resp({"PDF": "/upload/complete/603057/7024690127.pdf", "IMAGE": "ok"})
+    err_resp = _make_pdf_resp(b"ERROR")
+    session = _make_session(post_resp=meta_resp, get_resp=err_resp)
+    session.cookie_jar = MagicMock()
+    session.cookie_jar.filter_cookies = MagicMock(return_value={})
+
+    with patch("aiohttp.TCPConnector"), patch("aiohttp.ClientSession", return_value=session):
+        api = TeploenergoApi("u@e.com", "p")
+        api._sessid = "my_sessid"
+        api._phpsessid = "php_sess_123"
+        with pytest.raises(TeploenergoConnectionError, match="non-PDF"):
+            await api.download_bill("7024690127")
+
+
+async def test_download_bill_raises_when_invoice_not_ready():
+    meta_resp = _make_resp({})
+    session = _make_session(post_resp=meta_resp)
+    session.cookie_jar = MagicMock()
+    session.cookie_jar.filter_cookies = MagicMock(return_value={})
+
+    with patch("aiohttp.TCPConnector"), patch("aiohttp.ClientSession", return_value=session):
+        api = TeploenergoApi("u@e.com", "p")
+        api._sessid = "my_sessid"
+        api._phpsessid = "php_sess_123"
+        with pytest.raises(TeploenergoConnectionError, match="not available"):
+            await api.download_bill("7024690127")

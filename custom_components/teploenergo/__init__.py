@@ -6,6 +6,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import CONF_LS, DOMAIN, PLATFORMS
 from .coordinator import TeploenergoCoordinator
+from .services import async_setup_services, async_unload_services
 from .teploenergo_api import TeploenergoApi
 
 type TeploenergoConfigEntry = ConfigEntry[TeploenergoCoordinator]
@@ -22,6 +23,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TeploenergoConfigEntry) 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await async_setup_services(hass)
     return True
 
 
@@ -30,4 +32,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: TeploenergoConfigEntry)
     if unloaded:
         coordinator: TeploenergoCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
         await coordinator.api.close()
+        await async_unload_services(hass)
     return unloaded

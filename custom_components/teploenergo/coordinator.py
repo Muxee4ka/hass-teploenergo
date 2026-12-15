@@ -68,3 +68,7 @@ class TeploenergoCoordinator(DataUpdateCoordinator[TeploenergoData]):
             raise ConfigEntryAuthFailed from exc
         except TeploenergoConnectionError as exc:
             raise UpdateFailed(str(exc)) from exc
+
+    async def async_get_bill(self) -> bytes:
+        """Download the latest bill PDF for this personal account."""
+        return await self.api.download_bill(self.ls)
